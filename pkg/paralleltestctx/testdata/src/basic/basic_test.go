@@ -151,6 +151,53 @@ func TestOverwriteEarly(t *testing.T) {
 	})
 }
 
+func TestOverwriteEarlyWithOtherTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	t.Cleanup(cancel)
+	other, cancelOther := context.WithTimeout(context.Background(), time.Second)
+	t.Cleanup(cancelOther)
+	_ = other
+	ctx = context.Background()
+	t.Run("sub", func(t *testing.T) {
+		t.Parallel()
+		_ = ctx
+	})
+}
+
+func TestOverwriteEarlyAndLater(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	t.Cleanup(cancel)
+	ctx = context.Background()
+	t.Run("sub", func(t *testing.T) {
+		t.Parallel()
+		_ = ctx
+	})
+	ctx = context.TODO()
+	_ = ctx
+}
+
+func TestTimeoutAgainAfterOverwriteWarn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	t.Cleanup(cancel)
+	ctx = context.Background()
+	ctx, cancel = context.WithTimeout(ctx, time.Second)
+	t.Cleanup(cancel)
+	t.Run("sub", func(t *testing.T) {
+		t.Parallel()
+		_ = ctx // want "timeout context ctx used after a t.Parallel call"
+	})
+}
+
+func TestContextOverwrittenWithTimeoutWarn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	t.Run("sub", func(t *testing.T) {
+		t.Parallel()
+		ctx = helperTimeoutContext(t) // want "timeout context ctx overwritten after a t.Parallel call; did you mean to shadow the variable\\?"
+		_ = ctx
+	})
+}
+
 func wrapContext(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }

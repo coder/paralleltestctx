@@ -23,5 +23,5 @@ lint:
 .PHONY: lint
 
 test:
-	go test -test.v -timeout 30s -cover ./...
+	go test -test.v -race -timeout 30s -cover ./...
 .PHONY: test

@@ -19,13 +19,13 @@ import (
 //  2. The assignment must use `=`, not `:=`.
 //  3. The LHS must be an *ast.Ident (not a SelectorExpr, IndexExpr, etc.).
 //  4. The Ident must resolve to a *types.Var declared OUTSIDE this scope.
-//  5. The object must not already be tracked as a timeout context — the
-//     existing context-specific diagnostic covers that case.
+//  5. The Ident must not already be reported by the context-specific
+//     diagnostics.
 func (a *ctxAnalyzer) analyzeOuterVarReassignments(
 	pass *analysis.Pass,
 	scope ast.Node,
 	parallelCalls []ast.Node,
-	timeoutCtxObjs map[types.Object]struct{},
+	reported map[ast.Node]bool,
 ) {
 	if len(parallelCalls) == 0 {
 		return
@@ -44,7 +44,7 @@ func (a *ctxAnalyzer) analyzeOuterVarReassignments(
 		}
 		for _, lhs := range as.Lhs {
 			id, ok := lhs.(*ast.Ident)
-			if !ok || id.Name == "_" {
+			if !ok || id.Name == "_" || reported[id] {
 				continue
 			}
 			obj := pass.TypesInfo.Uses[id]
@@ -56,9 +56,6 @@ func (a *ctxAnalyzer) analyzeOuterVarReassignments(
 				continue
 			}
 			if v.Pos() >= scopeStart && v.Pos() <= scopeEnd {
-				continue
-			}
-			if _, isCtx := timeoutCtxObjs[obj]; isCtx {
 				continue
 			}
 			pass.Reportf(

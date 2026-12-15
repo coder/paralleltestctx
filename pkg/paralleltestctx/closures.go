@@ -118,21 +118,19 @@ func (a *ctxAnalyzer) checkClosureCall(pass *analysis.Pass, call *ast.CallExpr, 
 		return
 	}
 	captured := closures.capturedVars(obj)
-	callPos := pass.Fset.Position(call.Pos()).Offset
+	callPos := call.Pos()
 
-	reported := map[types.Object]bool{}
 	for _, ctx := range timeoutCtxs {
-		if _, ok := captured[ctx.obj]; !ok || reported[ctx.obj] {
+		if _, ok := captured[ctx.obj]; !ok {
 			continue
 		}
-		if ctx.invalidPos != 0 && pass.Fset.Position(ctx.invalidPos).Offset < callPos {
+		created, ok := ctx.timeoutAt(callPos)
+		if !ok {
 			continue
 		}
-		contextPos := pass.Fset.Position(ctx.pos).Offset
 		for _, parallelCall := range parallelCalls {
-			parallelPos := pass.Fset.Position(parallelCall.Pos()).Offset
-			if contextPos < parallelPos && callPos > parallelPos {
-				reported[ctx.obj] = true
+			parallelPos := parallelCall.Pos()
+			if created < parallelPos && callPos > parallelPos {
 				pass.Reportf(call.Pos(), "timeout context %s used after a t.Parallel call via closure %s", ctx.obj.Name(), obj.Name())
 				break
 			}

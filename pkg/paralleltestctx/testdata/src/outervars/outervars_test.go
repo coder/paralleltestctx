@@ -1,8 +1,10 @@
 package outervars
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // Bug: outer `err` reassigned (=) inside parallel subtest.
@@ -76,6 +78,20 @@ func TestMultiLHSWarn(t *testing.T) {
 		got, err = doInt() // want "outer-scope variable got reassigned" "outer-scope variable err reassigned"
 		_ = got
 		_ = err
+	})
+}
+
+// A context variable is flagged like any other when it holds no timeout
+// context from before t.Parallel.
+func TestOuterCtxWarn(t *testing.T) {
+	t.Parallel()
+	var ctx context.Context
+	var cancel context.CancelFunc
+	t.Run("sub", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel = context.WithTimeout(context.Background(), time.Second) // want "outer-scope variable ctx reassigned" "outer-scope variable cancel reassigned"
+		defer cancel()
+		_ = ctx
 	})
 }
 

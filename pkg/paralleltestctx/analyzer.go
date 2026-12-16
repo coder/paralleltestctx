@@ -1,20 +1,29 @@
 package paralleltestctx
 
 import (
-	"flag"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/ast/inspector"
 )
 
 const Doc = `warn when a context with a timeout/deadline is used after a t.Parallel call`
 
 func Analyzer() *analysis.Analyzer {
-	return newCtxAnalyzer().analyzer
+	a := &ctxAnalyzer{timeoutFuncs: timeoutFuncsWith("")}
+	analyzer := &analysis.Analyzer{
+		Name: "paralleltestctx",
+		Doc:  Doc,
+		Run:  a.run,
+	}
+	analyzer.Flags.Func("custom-funcs", "comma-separated list of additional function names that create timeout/deadline contexts", func(custom string) error {
+		a.timeoutFuncs = timeoutFuncsWith(custom)
+		return nil
+	})
+	return analyzer
 }
 
 type timeoutFunc struct {
@@ -23,35 +32,20 @@ type timeoutFunc struct {
 }
 
 type ctxAnalyzer struct {
-	analyzer        *analysis.Analyzer
-	timeoutFuncFlag string
-	timeoutFuncs    []timeoutFunc // cache for flag parsed w/ defaults
-}
-
-func newCtxAnalyzer() *ctxAnalyzer {
-	a := &ctxAnalyzer{}
-	var flags flag.FlagSet
-	flags.StringVar(&a.timeoutFuncFlag, "custom-funcs", "", "comma-separated list of additional function names that create timeout/deadline contexts")
-	a.analyzer = &analysis.Analyzer{
-		Name:  "paralleltestctx",
-		Doc:   Doc,
-		Run:   a.run,
-		Flags: flags,
-	}
-	return a
+	// Drivers run the analyzer on several packages at once, so this is only
+	// written when a flag is set, never during a run.
+	timeoutFuncs []timeoutFunc
 }
 
 // doesCreateTimeoutContext checks if the given call expression creates a
 // context with a deadline or timeout
 func (a *ctxAnalyzer) doesCreateTimeoutContext(call *ast.CallExpr) bool {
-	timeoutFuncs := a.getTimeoutFuncs()
-
 	// Check for receiver calls (e.g. context.WithTimeout, testutil.Context)
 	if se, ok := call.Fun.(*ast.SelectorExpr); ok {
 		funcName := se.Sel.Name
 		receiverName := extractReceiverName(se.X)
 
-		for _, fn := range timeoutFuncs {
+		for _, fn := range a.timeoutFuncs {
 			if fn.name == funcName {
 				if fn.receiver == "" || fn.receiver == receiverName {
 					return true
@@ -63,7 +57,7 @@ func (a *ctxAnalyzer) doesCreateTimeoutContext(call *ast.CallExpr) bool {
 	// Check for direct function calls (e.g., Context when no receiver specified)
 	if id, ok := call.Fun.(*ast.Ident); ok {
 		funcName := id.Name
-		for _, fn := range timeoutFuncs {
+		for _, fn := range a.timeoutFuncs {
 			if fn.receiver == "" && fn.name == funcName {
 				return true
 			}
@@ -235,19 +229,17 @@ func isStdlibContextType(typ types.Type) bool {
 	return obj.Name() == "Context" && obj.Pkg() != nil && obj.Pkg().Path() == "context"
 }
 
-func (a *ctxAnalyzer) getTimeoutFuncs() []timeoutFunc {
-	if a.timeoutFuncs != nil {
-		return a.timeoutFuncs
-	}
-
+// timeoutFuncsWith returns the standard timeout functions followed by the
+// ones named in the comma-separated custom list.
+func timeoutFuncsWith(custom string) []timeoutFunc {
 	// Always include standard timeout functions (context.WithTimeout, context.WithDeadline)
 	result := []timeoutFunc{
 		{receiver: "context", name: "WithTimeout"},
 		{receiver: "context", name: "WithDeadline"},
 	}
 
-	if a.timeoutFuncFlag != "" {
-		for f := range strings.SplitSeq(a.timeoutFuncFlag, ",") {
+	if custom != "" {
+		for f := range strings.SplitSeq(custom, ",") {
 			if trimmed := strings.TrimSpace(f); trimmed != "" {
 				if parts := strings.Split(trimmed, "."); len(parts) == 2 {
 					// receiver.function format (e.g., "testutil.Context")
@@ -260,7 +252,6 @@ func (a *ctxAnalyzer) getTimeoutFuncs() []timeoutFunc {
 		}
 	}
 
-	a.timeoutFuncs = result // cache the result
 	return result
 }
 
@@ -283,16 +274,15 @@ func (a *ctxAnalyzer) run(pass *analysis.Pass) (any, error) {
 
 	timeoutHelpers := a.collectTimeoutHelpers(pass, testFiles)
 
-	insp := inspector.New(testFiles)
-	nodeFilter := []ast.Node{(*ast.FuncDecl)(nil)}
-	insp.Preorder(nodeFilter, func(n ast.Node) {
-		fd := n.(*ast.FuncDecl)
-		if !isTestFunction(fd) {
-			return
+	for _, file := range testFiles {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || !isTestFunction(fd) {
+				continue
+			}
+			a.analyzeTestFunction(pass, fd, timeoutHelpers)
 		}
-
-		a.analyzeTestFunction(pass, fd, timeoutHelpers)
-	})
+	}
 	return nil, nil
 }
 
@@ -306,15 +296,10 @@ func (a *ctxAnalyzer) analyzeTestFunction(pass *analysis.Pass, fd *ast.FuncDecl,
 	// Collect all timeout contexts and their positions
 	timeoutCtxs := a.collectTimeoutContexts(pass, fd, helpers)
 
-	timeoutCtxObjs := make(map[types.Object]struct{}, len(timeoutCtxs))
-	for _, c := range timeoutCtxs {
-		timeoutCtxObjs[c.obj] = struct{}{}
-	}
-
 	closures := collectLocalClosures(pass, fd.Body)
 
 	// Find all t.Parallel() calls and check for context usage after them
-	a.analyzeScope(pass, fd.Body, testVarName, timeoutCtxs, timeoutCtxObjs, closures)
+	a.analyzeScope(pass, fd.Body, testVarName, timeoutCtxs, closures)
 }
 
 func isTestFunction(fd *ast.FuncDecl) bool {
@@ -349,15 +334,30 @@ func testParamName(fd *ast.FuncDecl) string {
 
 // timeoutContext represents a context variable created with a timeout/deadline
 type timeoutContext struct {
-	obj        types.Object
-	pos        token.Pos // position where it was created
-	invalidPos token.Pos // position where it was overwritten with non-timeout context (0 if still valid)
+	obj types.Object
+	// assignments to the variable in source order, from the first timeout context on
+	assigns []ctxAssignment
+}
+
+type ctxAssignment struct {
+	pos     token.Pos
+	timeout bool // whether the assigned context has a timeout/deadline
+}
+
+// timeoutAt reports whether the variable holds a timeout context at pos, and
+// where that context was assigned.
+func (c timeoutContext) timeoutAt(pos token.Pos) (created token.Pos, ok bool) {
+	for _, as := range slices.Backward(c.assigns) {
+		if as.pos < pos {
+			return as.pos, as.timeout
+		}
+	}
+	return token.NoPos, false
 }
 
 // collectTimeoutContexts finds all context variables created with a timeout/deadline functions
 func (a *ctxAnalyzer) collectTimeoutContexts(pass *analysis.Pass, fd *ast.FuncDecl, helpers timeoutHelperSet) []timeoutContext {
 	var contexts []timeoutContext
-	contextMap := make(map[types.Object]*timeoutContext)
 
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
@@ -381,18 +381,16 @@ func (a *ctxAnalyzer) collectTimeoutContexts(pass *analysis.Pass, fd *ast.FuncDe
 			return true
 		}
 
-		if a.exprContainsTimeoutContext(pass, as.Rhs[0], helpers) {
-			// This is a timeout context creation
-			ctx := timeoutContext{
-				obj: obj,
-				pos: as.Pos(),
+		timeout := a.exprContainsTimeoutContext(pass, as.Rhs[0], helpers)
+		i := slices.IndexFunc(contexts, func(c timeoutContext) bool { return c.obj == obj })
+		if i < 0 {
+			if !timeout {
+				return true
 			}
-			contexts = append(contexts, ctx)
-			contextMap[obj] = &contexts[len(contexts)-1]
-		} else if existingCtx, exists := contextMap[obj]; exists {
-			// This is an overwrite of an existing timeout context with non-timeout
-			existingCtx.invalidPos = as.Pos()
+			i = len(contexts)
+			contexts = append(contexts, timeoutContext{obj: obj})
 		}
+		contexts[i].assigns = append(contexts[i].assigns, ctxAssignment{pos: as.Pos(), timeout: timeout})
 
 		return true
 	})
@@ -400,7 +398,7 @@ func (a *ctxAnalyzer) collectTimeoutContexts(pass *analysis.Pass, fd *ast.FuncDe
 }
 
 // analyzeScope analyzes a specific scope (test function or subtest) for the pattern
-func (a *ctxAnalyzer) analyzeScope(pass *analysis.Pass, scope ast.Node, testVarName string, timeoutCtxs []timeoutContext, timeoutCtxObjs map[types.Object]struct{}, closures *localClosures) {
+func (a *ctxAnalyzer) analyzeScope(pass *analysis.Pass, scope ast.Node, testVarName string, timeoutCtxs []timeoutContext, closures *localClosures) {
 	var parallelCalls []ast.Node
 	reportedNodes := make(map[ast.Node]bool) // Track nodes we've already reported
 
@@ -410,7 +408,7 @@ func (a *ctxAnalyzer) analyzeScope(pass *analysis.Pass, scope ast.Node, testVarN
 			// Analyze the subtest scope separately with its own test variable
 			subtestVarName := a.getSubtestParamName(fl)
 			if subtestVarName != "" {
-				a.analyzeScope(pass, fl, subtestVarName, timeoutCtxs, timeoutCtxObjs, closures)
+				a.analyzeScope(pass, fl, subtestVarName, timeoutCtxs, closures)
 			}
 			return false // Don't continue into this scope
 		}
@@ -440,6 +438,7 @@ func (a *ctxAnalyzer) analyzeScope(pass *analysis.Pass, scope ast.Node, testVarN
 			}
 
 			if a.checkContextViolation(pass, id, n, parallelCalls, timeoutCtxs, false) {
+				reportedNodes[id] = true
 				return true
 			}
 		}
@@ -452,11 +451,15 @@ func (a *ctxAnalyzer) analyzeScope(pass *analysis.Pass, scope ast.Node, testVarN
 		return true
 	})
 
-	a.analyzeOuterVarReassignments(pass, scope, parallelCalls, timeoutCtxObjs)
+	a.analyzeOuterVarReassignments(pass, scope, parallelCalls, reportedNodes)
 }
 
 // checkContextViolation checks if a context identifier violates the t.Parallel usage rules
 func (a *ctxAnalyzer) checkContextViolation(pass *analysis.Pass, id *ast.Ident, node ast.Node, parallelCalls []ast.Node, timeoutCtxs []timeoutContext, isAssignment bool) bool {
+	if len(parallelCalls) == 0 || len(timeoutCtxs) == 0 {
+		return false
+	}
+
 	obj := pass.TypesInfo.ObjectOf(id)
 	if obj == nil {
 		return false
@@ -465,23 +468,19 @@ func (a *ctxAnalyzer) checkContextViolation(pass *analysis.Pass, id *ast.Ident, 
 	// Check if this identifier references a timeout context
 	for _, ctx := range timeoutCtxs {
 		if ctx.obj == obj {
+			nodePos := node.Pos()
+			created, ok := ctx.timeoutAt(nodePos)
+			if !ok {
+				// Overwritten with a non-timeout context before this usage, so don't warn
+				return false
+			}
+
 			// Check if this usage/assignment is after any parallel call in the same scope
 			for _, parallelCall := range parallelCalls {
-				parallelPos := pass.Fset.Position(parallelCall.Pos()).Offset
-				nodePos := pass.Fset.Position(node.Pos()).Offset
-				contextPos := pass.Fset.Position(ctx.pos).Offset
+				parallelPos := parallelCall.Pos()
 
 				// Context created before parallel call, but used/assigned after parallel call
-				if contextPos < parallelPos && nodePos > parallelPos {
-					// If context was invalidated (overwritten with non-timeout), check if that happened before this usage
-					if ctx.invalidPos != 0 {
-						invalidOffset := pass.Fset.Position(ctx.invalidPos).Offset
-						if invalidOffset < nodePos {
-							// Context was invalidated before this usage, so don't warn
-							return false
-						}
-					}
-
+				if created < parallelPos && nodePos > parallelPos {
 					if isAssignment {
 						pass.Reportf(node.Pos(), "timeout context %s overwritten after a t.Parallel call; did you mean to shadow the variable?", id.Name)
 					} else {
